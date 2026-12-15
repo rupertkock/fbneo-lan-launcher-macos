@@ -1,6 +1,40 @@
 import AppKit
+import Combine
 import Darwin
 import SwiftUI
+
+struct ROMGame: Identifiable, Equatable {
+    let id: String
+    let title: String
+
+    var displayName: String { title == id ? id : "\(title) (\(id))" }
+}
+
+enum GameFilter: String, CaseIterable {
+    case all = "所有遊戲"
+    case favorites = "收藏"
+    case hidden = "已隱藏"
+}
+
+func visibleGames(_ games: [ROMGame], favorites: Set<String>, hidden: Set<String>,
+                  filter: GameFilter, query: String = "") -> [ROMGame] {
+    let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    return games.filter { game in
+        let matchesFilter: Bool
+        switch filter {
+        case .all: matchesFilter = !hidden.contains(game.id)
+        case .favorites: matchesFilter = favorites.contains(game.id) && !hidden.contains(game.id)
+        case .hidden: matchesFilter = hidden.contains(game.id)
+        }
+        return matchesFilter && (search.isEmpty || game.displayName.localizedStandardContains(search))
+    }.sorted { lhs, rhs in
+        let leftFavorite = favorites.contains(lhs.id)
+        let rightFavorite = favorites.contains(rhs.id)
+        if leftFavorite != rightFavorite { return leftFavorite }
+        let order = lhs.title.localizedStandardCompare(rhs.title)
+        return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
+    }
+}
 
 struct FightcadeInstallation {
     let bundle: URL
@@ -31,17 +65,46 @@ struct FightcadeInstallation {
         }.first(where: \.isUsable)
     }
 
-    func availableGames() -> [String] {
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: romDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-        )) ?? []
-        let games = urls.compactMap { url -> String? in
-            let name = url.deletingPathExtension().lastPathComponent
-            guard url.pathExtension.lowercased() == "zip", Self.acceptsGame(name),
-                  name.lowercased() != "neogeo" else { return nil }
-            return name
+    func availableGames() -> [ROMGame] {
+        let files = FileManager.default
+        let locations: [(folder: String, prefix: String)] = [
+            ("", ""), ("megadrive", "md_"), ("nes", "nes_"),
+            ("nes_fds", "nes_"), ("nes_hb", "nes_"), ("sg1000", "sg1k_"),
+            ("coleco", "cv_"), ("gamegear", "gg_"), ("msx", "msx_"),
+            ("pce", "pce_"), ("sms", "sms_"), ("spectrum", "spec_"),
+            ("sgx", "sgx_"), ("tg16", "tg_")
+        ]
+        var games: [String: ROMGame] = [:]
+        for location in locations {
+            let directory = romDirectory.appendingPathComponent(location.folder)
+            let urls = (try? files.contentsOfDirectory(at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? []
+            for url in urls {
+                let name = url.deletingPathExtension().lastPathComponent
+                guard url.pathExtension.lowercased() == "zip",
+                      (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                      Self.acceptsGame(name), !["neogeo", "pgm"].contains(name) || !location.prefix.isEmpty else { continue }
+                let id = location.prefix + name
+                guard Self.acceptsGame(id) else { continue }
+                games[id] = ROMGame(id: id, title: gameTitle(id))
+            }
         }
-        return Array(Set(games)).sorted()
+        return games.values.sorted { $0.id < $1.id }
+    }
+
+    private func gameTitle(_ id: String) -> String {
+        if id == "kof97t" { return "拳皇 ’97 隨機優化版" }
+        let configuration = emulator.appendingPathComponent("config/games/\(id).ini")
+        guard let data = try? Data(contentsOf: configuration),
+              let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) else { return id }
+        let marker = "Config File for \(id) ("
+        for line in text.components(separatedBy: .newlines).prefix(8) {
+            if let range = line.range(of: marker), line.hasSuffix(")") {
+                let title = String(line[range.upperBound..<line.index(before: line.endIndex)])
+                if !title.isEmpty { return title }
+            }
+        }
+        return id
     }
 
     static func acceptsGame(_ name: String) -> Bool {
@@ -133,7 +196,21 @@ struct LauncherView: View {
     @AppStorage("lastPlayer") private var player = Player.one
     @State private var installation: FightcadeInstallation?
     @State private var addresses: [LocalAddress] = []
-    @State private var games: [String] = []
+    @AppStorage("favoriteGameIDs") private var storedFavorites = ""
+    @AppStorage("hiddenGameIDs") private var storedHidden = ""
+    @State private var games: [ROMGame] = []
+    @State private var showingLibrary = false
+    @State private var filter = GameFilter.all
+    @State private var query = ""
+    private let refreshTimer = Timer.publish(every: 4, on: .main, in: .common).autoconnect()
+
+    private var favorites: Set<String> { Set(storedFavorites.split(separator: ",").map(String.init)) }
+    private var hidden: Set<String> { Set(storedHidden.split(separator: ",").map(String.init)) }
+    private var displayedGames: [ROMGame] {
+        visibleGames(games, favorites: favorites, hidden: hidden, filter: filter, query: query)
+    }
+    private var selectedGame: ROMGame? { games.first { $0.id == game } }
+    private var visibleCount: Int { games.filter { !hidden.contains($0.id) }.count }
     @State private var game = ""
     @State private var running: Process?
     @State private var diagnostic = false
@@ -171,12 +248,39 @@ struct LauncherView: View {
                     }
                     HStack {
                         Text("遊戲").frame(width: 92, alignment: .leading)
-                        Picker("遊戲", selection: $game) {
-                            if games.isEmpty { Text("找不到 FBNeo 遊戲").tag("") }
-                            ForEach(games, id: \.self) { name in
-                                Text(name == "kof97t" ? "拳皇 ’97 隨機優化版 (kof97t)" : name).tag(name)
+                        Button {
+                            refreshGames()
+                            filter = .all
+                            query = ""
+                            showingLibrary = true
+                        } label: {
+                            HStack {
+                                Text(selectedGame?.displayName ?? "選擇遊戲")
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption)
                             }
-                        }.labelsHidden()
+                            .frame(maxWidth: .infinity)
+                        }
+                        .accessibilityLabel("選擇遊戲")
+                        .help(selectedGame?.displayName ?? "開啟遊戲庫")
+                        Button("管理…") {
+                            refreshGames()
+                            filter = .all
+                            query = ""
+                            showingLibrary = true
+                        }
+                        .help("搜尋、收藏及隱藏遊戲")
+                    }
+                    HStack {
+                        Text("已安裝 \(games.count) 款 · 顯示 \(visibleCount) 款")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.leading, 100)
+                        Spacer()
+                        Button("ROM 資料夾") {
+                            if let installation { NSWorkspace.shared.open(installation.romDirectory) }
+                        }.buttonStyle(.borderless).disabled(installation == nil)
                     }
                 }.padding(8)
             }.disabled(running != nil)
@@ -242,6 +346,119 @@ struct LauncherView: View {
         .padding(24)
         .frame(width: 555)
         .onAppear(perform: refresh)
+        .onReceive(refreshTimer) { _ in
+            if running == nil { refreshGames() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if running == nil {
+                refreshGames()
+                addresses = LocalAddress.current()
+            }
+        }
+        .sheet(isPresented: $showingLibrary) { libraryView }
+    }
+
+    private var libraryView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("遊戲庫").font(.title2.bold())
+                    Text("已安裝 \(games.count) 款遊戲").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    refreshGames()
+                } label: {
+                    Label("重新整理", systemImage: "arrow.clockwise")
+                }
+            }
+            TextField("搜尋遊戲名稱或 ROM 代號", text: $query)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("搜尋遊戲")
+            Picker("遊戲分類", selection: $filter) {
+                ForEach(GameFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+
+            if displayedGames.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "gamecontroller").font(.system(size: 28))
+                    Text(query.isEmpty ? "這個分類暫時沒有遊戲" : "找不到相符的遊戲")
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(displayedGames) { entry in
+                    HStack(spacing: 10) {
+                        Button {
+                            game = entry.id
+                            lastGame = entry.id
+                            showingLibrary = false
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: game == entry.id ? "checkmark.circle.fill" : "gamecontroller")
+                                    .foregroundColor(game == entry.id ? .accentColor : .secondary)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(entry.title).fontWeight(.medium).lineLimit(2)
+                                    Text(entry.id).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(hidden.contains(entry.id))
+                        Button {
+                            toggleFavorite(entry.id)
+                        } label: {
+                            Image(systemName: favorites.contains(entry.id) ? "star.fill" : "star")
+                                .foregroundColor(favorites.contains(entry.id) ? .orange : .secondary)
+                        }.buttonStyle(.borderless)
+                            .accessibilityLabel(favorites.contains(entry.id) ? "取消收藏 \(entry.id)" : "收藏 \(entry.id)")
+                        Button(hidden.contains(entry.id) ? "恢復" : "隱藏") {
+                            toggleHidden(entry.id)
+                        }.buttonStyle(.borderless)
+                            .accessibilityLabel((hidden.contains(entry.id) ? "恢復 " : "隱藏 ") + entry.id)
+                    }
+                    .padding(.vertical, 4)
+                }.listStyle(.inset)
+            }
+            Divider()
+            HStack {
+                Text("隱藏的遊戲可在「已隱藏」中恢復。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("完成") { showingLibrary = false }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 565, height: 480)
+    }
+
+    private func toggleFavorite(_ id: String) {
+        var ids = favorites
+        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+        storedFavorites = ids.sorted().joined(separator: ",")
+    }
+
+    private func toggleHidden(_ id: String) {
+        var ids = hidden
+        if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+        storedHidden = ids.sorted().joined(separator: ",")
+        reconcileSelection()
+    }
+
+    private func refreshGames() {
+        let updated = installation?.availableGames() ?? []
+        if games != updated { games = updated }
+        reconcileSelection()
+    }
+
+    private func reconcileSelection() {
+        let available = visibleGames(games, favorites: favorites, hidden: hidden, filter: .all)
+        let preferred = game.isEmpty ? lastGame : game
+        if available.contains(where: { $0.id == preferred }) { game = preferred; return }
+        game = available.first(where: { favorites.contains($0.id) })?.id
+            ?? available.first(where: { $0.id == "kof97t" })?.id
+            ?? available.first?.id ?? ""
     }
 
     private func chooseInstallation() {
@@ -264,13 +481,7 @@ struct LauncherView: View {
 
     private func refresh() {
         installation = FightcadeInstallation.locate(savedPath: savedPath)
-        games = installation?.availableGames() ?? []
-        let preferred = game.isEmpty ? lastGame : game
-        if games.contains(preferred) {
-            game = preferred
-        } else {
-            game = games.contains("kof97t") ? "kof97t" : (games.first ?? "")
-        }
+        refreshGames()
         addresses = LocalAddress.current()
         hasError = false
         status = ""
@@ -283,7 +494,8 @@ struct LauncherView: View {
 
     private func launch() {
         guard running == nil, let installation, installation.isUsable,
-              installation.availableGames().contains(game) else {
+              installation.availableGames().contains(where: { $0.id == game }),
+              !hidden.contains(game) else {
             showError("找不到遊戲或 Fightcade 安裝，請重新讀取。")
             return
         }
@@ -306,7 +518,7 @@ struct LauncherView: View {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let url = folder.appendingPathComponent(diagnostic ? "network-diagnostic.log" : "launch.log")
             let header = diagnostic
-                ? "FBNeo LAN Launcher 1.1 | \(Date()) | \(game) | \(player.name) | UDP \(player.localPort) → \(player.peerPort)\n"
+                ? "FBNeo LAN Launcher 1.2 | \(Date()) | \(game) | \(player.name) | UDP \(player.localPort) → \(player.peerPort)\n"
                 : ""
             try Data(header.utf8).write(to: url, options: .atomic)
             let output = try FileHandle(forWritingTo: url)
